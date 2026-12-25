@@ -1,0 +1,164 @@
+name: Check
+
+# Runs strangers' build code: no secrets, and a token that can only read.
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # The socode-catalog tool, pinned to a commit of socodehq/socode.
+  SOCODE_REF: c107fc5f079101775822c7f8f3540b51a04995e5
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      builds: ${{ steps.plan.outputs.builds }}
+      smoke: ${{ steps.plan.outputs.smoke }}
+      smokes: ${{ steps.plan.outputs.smokes }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: base, ref: "${{ github.event.pull_request.base.sha }}", persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: pr, fetch-depth: 2, persist-credentials: false }
+      - run: git -C pr -c core.quotepath=off diff --no-renames --name-only HEAD^1 HEAD > changed.txt
+      - id: plan
+        run: node base/scripts/plan.mjs pr/plugins changed.txt >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: { name: changed, path: changed.txt, retention-days: 1 }
+
+  tool:
+    runs-on: ubuntu-latest
+    steps:
+      - id: cache
+        uses: actions/cache@v4
+        with: { path: socode-catalog, key: "socode-catalog-${{ env.SOCODE_REF }}" }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with: { repository: socodehq/socode, ref: "${{ env.SOCODE_REF }}", path: socode, persist-credentials: false }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build --locked --release --manifest-path socode/crates/socode-gpui/Cargo.toml -p socode-catalog --target-dir target
+          cp target/release/socode-catalog socode-catalog
+      - run: tar -cf tool.tar socode-catalog
+      - uses: actions/upload-artifact@v4
+        with: { name: tool, path: tool.tar, retention-days: 1 }
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.builds != '0'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.build) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      FOLDER: ${{ matrix.folder }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: base, ref: "${{ github.event.pull_request.base.sha }}", persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: pr, persist-credentials: false }
+      - if: matrix.kind == 'npm'
+        uses: actions/setup-node@v4
+        with: { node-version: "${{ matrix.version }}" }
+      - if: matrix.kind == 'go'
+        uses: actions/setup-go@v5
+        with: { go-version: "${{ matrix.version }}", cache: false }
+      - if: matrix.kind == 'rust'
+        run: rustup toolchain install "$VERSION" --profile minimal -t aarch64-apple-darwin -t x86_64-apple-darwin && rustup default "$VERSION"
+      - name: Build twice and compare
+        env:
+          BUILD_OFFLINE: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: node base/scripts/build.mjs "pr/plugins/$FOLDER" "built/$FOLDER"
+      - id: name
+        run: echo "name=built-${FOLDER/\//--}" >> "$GITHUB_OUTPUT"
+      - run: tar -cf built.tar -C built .
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ steps.name.outputs.name }}", path: built.tar, retention-days: 1 }
+
+  review:
+    needs: [plan, tool, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.tool.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      AUTHOR: ${{ github.event.pull_request.user.login }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: base, ref: "${{ github.event.pull_request.base.sha }}", persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: pr, persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { path: in }
+      - name: Put the built plugins in place
+        run: |
+          tar -xf in/tool/tool.tar
+          for built in in/built-*/built.tar; do
+            if [ -f "$built" ]; then tar -xf "$built" -C pr/plugins; fi
+          done
+      - run: node base/scripts/listed.mjs in/changed/changed.txt listed
+      - name: Review
+        run: |
+          mkdir -p report
+          ./socode-catalog review pr/plugins --base base/plugins --author "$AUTHOR" \
+            --changed in/changed/changed.txt --listed listed --markdown report/checks.md
+      - if: always()
+        run: cat report/checks.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: report, path: report, retention-days: 7, if-no-files-found: ignore }
+
+  smoke:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.outputs.smokes != '0' && needs.build.result != 'failure' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: ${{ fromJSON(needs.plan.outputs.smoke) }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      FOLDER: ${{ matrix.folder }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: pr, persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { path: in, pattern: built-* }
+      - run: |
+          for built in in/built-*/built.tar; do
+            if [ -f "$built" ]; then tar -xf "$built" -C pr/plugins; fi
+          done
+      - name: Fetch the newest SOCode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R socodehq/socode -p '*-arm64.dmg' -p '*-arm64.dmg.sha256' -D app
+          cd app && shasum -a 256 -c ./*.sha256
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/socode" ./*.dmg
+      - name: Load the plugin and draw its views
+        run: |
+          "$RUNNER_TEMP/socode/SOCode.app/Contents/MacOS/socode-gpui" plugin check \
+            "$PWD/pr/plugins/$FOLDER" --data-dir "$RUNNER_TEMP/data" | tee check.json
+          node -e 'process.exit(JSON.parse(require("fs").readFileSync("check.json")).ok === true ? 0 : 1)'
+
+  # The one check branch protection asks for.
+  checks:
+    needs: [plan, tool, build, review, smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          REVIEW: ${{ needs.review.result }}
+        run: |
+          echo "$RESULTS"
+          [ "$REVIEW" = success ] && ! [[ "$RESULTS" =~ failure|cancelled ]]

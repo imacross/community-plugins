@@ -1,0 +1,95 @@
+name: AI review
+
+# Runs from main after Check, so a pull request cannot change it. Nothing a
+# pull request wrote is run here; the job that reads it with the Claude
+# token cannot write to GitHub, and the job that writes has no Claude token.
+on:
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ai-review-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+env:
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  gate:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: read }
+    outputs:
+      found: ${{ steps.gate.outputs.found }}
+      number: ${{ steps.gate.outputs.number }}
+      outside: ${{ steps.gate.outputs.outside }}
+      team: ${{ steps.gate.outputs.team }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: node scripts/gate.mjs >> "$GITHUB_OUTPUT"
+
+  # The repository variable AI_REVIEW = off stops it at once.
+  note:
+    needs: gate
+    if: needs.gate.outputs.found == 'yes' && needs.gate.outputs.outside == 'no' && github.event.workflow_run.conclusion == 'success' && vars.AI_REVIEW != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ai-review
+    permissions: { contents: read, pull-requests: read, actions: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: main, persist-credentials: false }
+      - run: npm install --global --ignore-scripts=false @anthropic-ai/claude-code@2.1.356
+      - name: Fetch the change as files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.gate.outputs.number }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/work/plugin" && cd "$RUNNER_TEMP/work"
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$HEAD_SHA" | tar -xz --strip-components=1 -C plugin
+          find plugin -type l -delete
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" -H 'accept: application/vnd.github.diff' > change.diff \
+            || echo 'The diff is too large; read the plugin folders.' > change.diff
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n report -D report && mv report/checks.md . || true
+      - name: Review
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+        run: main/scripts/ai-review.sh "$RUNNER_TEMP/work" "$PWD/note.json"
+      - uses: actions/upload-artifact@v4
+        with: { name: note, path: note.json, retention-days: 7 }
+
+  post:
+    needs: [gate, note]
+    if: ${{ !cancelled() && needs.gate.outputs.found == 'yes' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: write, statuses: write, actions: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - if: needs.note.result == 'success'
+        uses: actions/download-artifact@v4
+        with: { name: note, path: note }
+      - if: needs.gate.outputs.outside == 'no'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: report, path: report, run-id: "${{ github.event.workflow_run.id }}", github-token: "${{ github.token }}" }
+      - run: node scripts/post.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.gate.outputs.number }}
+          OUTSIDE: ${{ needs.gate.outputs.outside }}
+          TEAM: ${{ needs.gate.outputs.team }}
+          NOTE_RESULT: ${{ needs.note.result }}
+          CHECKS: ${{ github.event.workflow_run.conclusion }}
+          AI_REVIEW: ${{ vars.AI_REVIEW }}
