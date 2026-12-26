@@ -1,10 +1,11 @@
 // Takes the review out of Claude's answer: node scripts/ai-output.mjs <raw> <out>
 import { readFileSync, writeFileSync } from 'node:fs'
+import { complete } from './comment.mjs'
 
 const [raw, out] = process.argv.slice(2)
 const answer = JSON.parse(readFileSync(raw, 'utf8'))
 const review = answer.structured_output
-if (answer.is_error || typeof review?.blocking !== 'boolean' || !Array.isArray(review.findings)) {
+if (answer.is_error || !complete(review)) {
   throw new Error(`no review came back (${answer.subtype ?? 'unknown'})`)
 }
 const text = JSON.stringify(review)

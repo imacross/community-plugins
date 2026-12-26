@@ -56,8 +56,13 @@ jobs:
           RUN: ${{ github.event.workflow_run.id }}
         run: |
           mkdir -p "$RUNNER_TEMP/work/plugin" && cd "$RUNNER_TEMP/work"
-          gh api "repos/$GITHUB_REPOSITORY/tarball/$HEAD_SHA" | tar -xz --strip-components=1 -C plugin
+          # Not the tarball: a .gitattributes in the plugin can leave files out of it.
+          git init -q plugin
+          git -C plugin fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$HEAD_SHA"
+          GIT_LFS_SKIP_SMUDGE=1 git -C plugin checkout -q --detach FETCH_HEAD
+          rm -rf plugin/.git
           find plugin -type l -delete
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)' > changed.txt
           gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" -H 'accept: application/vnd.github.diff' > change.diff \
             || echo 'The diff is too large; read the plugin folders.' > change.diff
           gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n report -D report && mv report/checks.md . || true

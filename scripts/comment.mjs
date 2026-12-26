@@ -17,28 +17,52 @@ export function plain(text, max = 1500) {
     .trim()
 }
 
+const SEVERITY = { blocking: 'Serious', concern: 'Look at', note: 'Note' }
+const TOLD = { readme: '', manifest: ' (only the manifest says so)', nowhere: ' (**users are not told**)' }
+
+/** Whether the model's answer is a whole review; anything else never passes. */
+export function complete(review) {
+  return typeof review?.blocking === 'boolean' && typeof review.summary === 'string'
+    && Array.isArray(review.findings) && review.findings.every((f) => Object.hasOwn(SEVERITY, f?.severity))
+    && Array.isArray(review.behaviour) && review.behaviour.every((b) => Object.hasOwn(TOLD, b?.told))
+    && Array.isArray(review.unchecked)
+}
+
 /** `review` is the model's answer, or null when there is none and `why` says so. */
 export function verdict(review, why) {
   if (!review) return { state: 'error', description: why }
+  if (!complete(review)) return { state: 'error', description: 'The AI review came back incomplete.' }
   const blocking = review.blocking || review.findings.some((f) => f.severity === 'blocking')
   return blocking
     ? { state: 'failure', description: 'The AI note found something serious; a reviewer must answer it' }
     : { state: 'success', description: 'The AI note found nothing serious' }
 }
 
+const where = ({ file, line }) => (file ? ` (${plain(file, 200)}${Number.isInteger(line) ? `:${line}` : ''})` : '')
+
 export function comment({ sha, checks, review, why }) {
   const lines = [MARKER, headMarker(sha), checks.trim() || 'The automatic checks left no report.', '', '### AI review note', '']
-  if (!review) {
-    lines.push(plain(why))
+  const { state, description } = verdict(review, why)
+  // First, so a long note cannot push it out.
+  if (state !== 'success') {
+    lines.push('**This blocks the merge.** A reviewer can answer it with a comment: `/accept-note <why it is fine>`', '')
+  }
+  if (!complete(review)) {
+    lines.push(plain(description))
   } else {
     lines.push(plain(review.summary), '')
-    for (const f of review.findings.slice(0, 20)) {
-      const where = f.file ? ` (${plain(f.file, 200)}${Number.isInteger(f.line) ? `:${f.line}` : ''})` : ''
-      lines.push(`- **${{ blocking: 'Serious', concern: 'Look at', note: 'Note' }[f.severity] ?? 'Note'}: ${plain(f.title, 200)}**${where} ${plain(f.detail)}`)
+    const order = Object.keys(SEVERITY)
+    const findings = review.findings.slice(0, 20).sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity))
+    for (const f of findings) lines.push(`- **${SEVERITY[f.severity]}: ${plain(f.title, 200)}**${where(f)} ${plain(f.detail)}`)
+    if (findings.length === 0) lines.push('No findings.')
+    if (review.behaviour.length > 0) {
+      lines.push('', '**What it does outside its own window**', '')
+      for (const b of review.behaviour.slice(0, 15)) lines.push(`- ${plain(b.does, 400)}${where(b)}${TOLD[b.told]}`)
     }
-  }
-  if (verdict(review, why).state !== 'success') {
-    lines.push('', 'This blocks the merge. A reviewer can answer it with a comment: `/accept-note <why it is fine>`')
+    if (review.unchecked.length > 0) {
+      lines.push('', '**Not checked**', '')
+      for (const u of review.unchecked.slice(0, 8)) lines.push(`- ${plain(u, 400)}`)
+    }
   }
   lines.push('', '<sub>Written by an AI. It advises; a person reviews and approves every plugin.</sub>')
   return lines.join('\n').slice(0, 60_000)
